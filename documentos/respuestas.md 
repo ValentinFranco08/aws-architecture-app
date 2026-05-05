@@ -1,0 +1,916 @@
+# RESPUESTAS A LAS PREGUNTAS DE LA TAREA
+## AWS Infrastructure - 7 Capas
+
+---
+
+## 1. ¿Qué servicio recibe primero la request del usuario?
+
+**Respuesta:** **AWS Route 53 (DNS)**
+
+### Explicación:
+
+Cuando un usuario escribe `miapp.com` en su navegador, sucede lo siguiente:
+
+```
+Paso 1: Navegador del usuario
+   └─ "Voy a miapp.com"
+   └─ Pero necesita conocer la dirección IP...
+
+Paso 2: DNS Lookup
+   └─ Navegador consulta a Route 53
+   └─ "¿Cuál es la IP de miapp.com?"
+
+Paso 3: Route 53 responde
+   └─ "miapp.com = 12.34.56.78"
+   └─ (Esa es la IP de CloudFront)
+
+Paso 4: Navegador se conecta
+   └─ Se conecta a 12.34.56.78
+   └─ Que es CloudFront
+```
+
+### ¿Por qué Route 53 es PRIMERO?
+
+- **DNS es obligatorio:** Sin DNS, el navegador no sabe a dónde conectarse
+- **No hay alternativa:** No puedes saltarte el DNS
+- **Un solo punto de entrada:** El usuario no se conecta directamente a CloudFront, WAF o API Gateway. Route 53 es quien lo direcciona
+
+### Flujo Secuencial Correcto:
+```
+Usuario → Route 53 → CloudFront → WAF → API Gateway → Microservicio
+ (DNS)    (CDN)     (Firewall)  (Enrutador)
+```
+
+---
+
+## 2. ¿Para qué sirve CloudFront?
+
+**Respuesta:** **CloudFront es una Red de Distribución de Contenido (CDN)**
+
+### Funciones Principales:
+
+#### **1. Cachea contenido estático**
+- HTML, CSS, JavaScript, imágenes
+- Se almacena en 200+ servidores globales (edge locations)
+- El contenido se sirve desde el servidor más cercano al usuario
+
+**Ejemplo:**
+```
+Usuario en Buenos Aires solicita: index.html
+├─ Sin CloudFront: 200ms (desde us-east-1)
+└─ Con CloudFront: 5ms (desde Miami edge location)
+```
+
+#### **2. Reduce latencia**
+- Servidores edge locations en todos los continentes
+- Contenido más cerca del usuario = más rápido
+
+#### **3. Reduce carga en el backend**
+- Si 1 millón de usuarios solicitan index.html
+- Sin CloudFront: 1M requests al servidor de origen
+- Con CloudFront: Solo 1 request al origen, el resto desde caché
+
+**Impacto:**
+```
+Sin CloudFront:
+100 usuarios simultáneos → 100 requests al backend
+
+Con CloudFront:
+100 usuarios simultáneos → 1 request al backend (si está en caché)
+Ahorro: 99% de requests
+```
+
+#### **4. Comprime datos**
+- Gzip compression reduce tamaño en ~60%
+- Archivo de 100KB → 40KB comprimido
+- Transferencia más rápida
+
+#### **5. DDoS Protection**
+- AWS absorbe ataques distribuidos en CloudFront
+- Tu infraestructura nunca ve el tráfico malicioso
+
+#### **6. SSL/TLS Termination**
+- CloudFront maneja encriptación HTTPS
+- Reduce carga de procesamiento en backend
+- Certificados SSL incluidos
+
+### Diagrama de Cómo Funciona:
+
+```
+Contenido frecuente (caché):
+├─ HTML/CSS/JS estático
+├─ Imágenes
+├─ Fuentes
+└─ Videos
+
+Flujo:
+GET /index.html
+  ├─ ¿CloudFront tiene en caché?
+  │  ├─ SÍ → Retorna directamente (2ms) ✓
+  │  └─ NO → Solicita al origen
+  │     └─ Recibe del servidor
+  │     └─ Guarda en caché por TTL
+  │     └─ Retorna al usuario
+
+Próximas solicitudes:
+GET /index.html → CloudFront (caché) → Usuario (2ms)
+(No toca el servidor de origen)
+```
+
+### Beneficios Cuantificables:
+
+| Métrica | Sin CloudFront | Con CloudFront | Mejora |
+|---------|---------------|-----------------|---------| 
+| **Latencia** | 200ms | 5-50ms | 4-40x más rápido |
+| **Carga servidor** | 100% | 5-10% | 90% menos |
+| **Ancho banda** | 100% | 20-30% | 70% menos |
+| **Costo** | Alto | Bajo | ~70% más barato |
+
+---
+
+## 3. ¿Qué rol cumple API Gateway?
+
+**Respuesta:** **API Gateway es el enrutador y validador central de todas las APIs**
+
+### Responsabilidades:
+
+#### **1. RECIBE todas las requests**
+- GET /api/products
+- POST /api/payments
+- PUT /api/users/{id}
+- DELETE /api/orders/{id}
+
+#### **2. VALIDA requests**
+```
+Verifica:
+✓ ¿El método HTTP es válido? (GET, POST, etc.)
+✓ ¿La ruta existe en la API?
+✓ ¿Los parámetros tienen tipos correctos?
+✓ ¿El body es JSON válido?
+✓ ¿Authorization header está presente?
+
+Si algo falla:
+✗ Retorna error (400 Bad Request)
+✗ Sin llamar al microservicio
+```
+
+#### **3. AUTORIZA usando Cognito**
+```
+API Gateway recibe request con token JWT:
+  "Authorization: Bearer eyJhbGci..."
+
+Pregunta a Cognito:
+  "¿Es válido este token?"
+
+Cognito verifica:
+  ✓ Firma del token es válida
+  ✓ Token no está expirado
+  ✓ Usuario existe
+
+Resultado:
+  ✓ VÁLIDO → Continúa
+  ✗ INVÁLIDO → Retorna 401 Unauthorized
+```
+
+#### **4. ENRUTA requests a microservicios**
+```
+Tabla de routing:
+GET  /api/products         → Products Service (Lambda)
+GET  /api/products/{id}    → Products Service (Lambda)
+POST /api/payments         → Payments Service (Lambda)
+GET  /api/auth/me          → Auth Service (Lambda)
+
+Request llega: GET /api/products
+API Gateway: "Esto va a Products Service"
+Envía el request al Lambda correcto
+```
+
+#### **5. IMPLEMENTA rate limiting**
+```
+Límite por usuario: 100 requests/minuto
+Usuario A: 150 requests/minuto
+  → API Gateway bloquea requests 101-150
+  → Retorna 429 Too Many Requests
+  → Protege backend de abusos
+```
+
+#### **6. RETORNA responses formateadas**
+```
+Microservicio retorna: {"id": 1, "name": "Laptop"}
+
+API Gateway:
+  ├─ Añade status code: 200 OK
+  ├─ Añade headers: Content-Type, Cache-Control
+  ├─ Formatea body: JSON válido
+  └─ Retorna al cliente
+```
+
+### Flujo Completo de API Gateway:
+
+```
+1. REQUEST ENTRA
+   GET /api/products + Authorization header
+
+2. VALIDA
+   ✓ Estructura OK
+   ✓ Authorization header presente
+   ✓ Endpoint existe
+
+3. AUTORIZA
+   Llama a Cognito: "¿Token válido?"
+   Cognito: "✓ user_id=12345"
+
+4. ENRUTA
+   Identifica: GET /api/products → Products Service
+   Envía a Lambda
+
+5. ESPERA RESPONSE
+   Lambda procesa
+   Lambda retorna datos: [{id: 1, name: "Laptop"}, ...]
+
+6. FORMATEA RESPONSE
+   Status: 200 OK
+   Headers: {...}
+   Body: JSON formateado
+
+7. RETORNA
+   Usuario recibe respuesta
+```
+
+### ¿Por qué es crítico?
+
+```
+Sin API Gateway:
+❌ No hay forma de acceder a microservicios
+❌ No hay validación de requests
+❌ No hay control de acceso
+❌ No hay rate limiting
+❌ No hay monitoreo centralizado
+
+Con API Gateway:
+✓ Un solo punto de entrada
+✓ Todas las requests validadas
+✓ Seguridad centralizada
+✓ Control de tráfico
+✓ Fácil de monitorear y escalar
+```
+
+---
+
+## 4. ¿Dónde se autentica el usuario?
+
+**Respuesta:** **Amazon Cognito**
+
+### Proceso de Autenticación:
+
+#### **PRIMER ACCESO (Login):**
+
+```
+Paso 1: Usuario entra credenciales
+  ├─ Email: user@example.com
+  ├─ Contraseña: micontraseña123
+  └─ (en el formulario del navegador)
+
+Paso 2: App envía a API Gateway
+  POST /api/auth/login
+  Body: {
+    "email": "user@example.com",
+    "password": "micontraseña123"
+  }
+
+Paso 3: API Gateway enruta a Auth Service
+  → Envía request a Auth Service (Lambda)
+
+Paso 4: Auth Service llama a Cognito
+  cognito.authenticate({
+    email: "user@example.com",
+    password: "micontraseña123"
+  })
+
+Paso 5: Cognito verifica credenciales
+  ✓ ¿Email existe en BD?
+  ✓ ¿Contraseña es correcta? (verifica hash bcrypt)
+  ✓ ¿Usuario está habilitado?
+
+Paso 6: Cognito genera JWT (token)
+  Si válidas:
+    ├─ Crea payload: {user_id: 12345, email: "..."}
+    ├─ Firma con clave secreta AWS
+    ├─ Genera expiración: 1 hora
+    └─ Retorna: "eyJhbGciOiJIUzI1NiIs..."
+
+Paso 7: Auth Service retorna token
+  Response: {
+    "token": "eyJhbGciOiJIUzI1NiIs...",
+    "expires_in": 3600,
+    "user_id": "12345"
+  }
+
+Paso 8: Usuario guarda token
+  ├─ localStorage o sessionStorage
+  ├─ Cookie segura
+  └─ En variable en memoria
+```
+
+#### **SIGUIENTES REQUESTS (Autenticado):**
+
+```
+Paso 1: Usuario hace GET /api/products
+  ├─ Incluye token en header:
+  └─ Authorization: Bearer eyJhbGciOiJIUzI1NiIs...
+
+Paso 2: API Gateway recibe request
+  ├─ Ve header Authorization
+  ├─ Extrae token
+
+Paso 3: API Gateway VALIDA token
+  ├─ Verifica que tenga formato JWT
+  ├─ Verifica que no esté expirado
+  └─ Llama a Cognito para validar
+
+Paso 4: Cognito valida
+  ├─ Verifica firma (solo AWS tiene la clave)
+  ├─ Verifica expiración
+  ├─ Verifica que usuario exista
+  └─ Retorna: "✓ Valid, user_id=12345"
+
+Paso 5: API Gateway autoriza
+  ├─ Token es válido ✓
+  ├─ Continúa con request
+  └─ Enruta a Products Service
+
+Paso 6: Microservicio procesa
+  ├─ Sabe que es el usuario 12345
+  ├─ Consulta BD
+  ├─ Retorna datos autorizados
+  └─ Respuesta: 200 OK con productos
+```
+
+#### **EN CASO DE ERROR:**
+
+```
+Usuario intenta acceder con token inválido:
+  Authorization: Bearer token_expirado
+
+API Gateway:
+  ├─ Llama a Cognito
+  ├─ Cognito: "❌ Token expirado"
+  └─ API Gateway retorna: 401 Unauthorized
+
+Usuario NUNCA llama al microservicio
+```
+
+### ¿Por qué Cognito?
+
+```
+✓ Gestión de usuarios sin código
+✓ Hashing seguro de contraseñas (bcrypt)
+✓ Soporte para MFA (autenticación multifactor)
+✓ Integración con Google, Facebook, Azure AD
+✓ Recuperación de contraseña automática
+✓ Cumple GDPR y regulaciones de seguridad
+✓ Auditoría de accesos
+✓ Escalable automáticamente
+```
+
+---
+
+## 5. ¿Por qué conviene usar SQS entre servicios?
+
+**Respuesta:** **Desacoplamiento de servicios y garantía de confiabilidad**
+
+### Problema Sin SQS (Síncrono):
+
+```
+Payments Service → Directamente a Notifications Service
+
+Si Notifications Service está CAÍDO:
+❌ Request se cuelga esperando
+❌ Usuario espera 30+ segundos → timeout
+❌ Pago se procesa pero notificación SE PIERDE
+❌ Cliente no sabe que fue exitoso
+❌ Inconsistencia de datos
+❌ Pérdida económica
+```
+
+### Solución Con SQS (Asincrónico):
+
+```
+Paso 1: Usuario confirma pago
+  POST /api/payments
+  Body: {product_id: 1, amount: $1500}
+
+Paso 2: Payments Service procesa pago
+  ├─ Verifica stock ✓
+  ├─ Valida tarjeta ✓
+  ├─ Procesa con Stripe ✓
+  ├─ Guarda en RDS ✓
+  └─ Coloca mensaje en SQS:
+     {
+       "order_id": "ord_12345",
+       "user_id": "usr_456",
+       "amount": 1500,
+       "timestamp": "2024-05-02T10:30:00Z"
+     }
+
+Paso 3: Payments Service retorna AL USUARIO
+  Response: {
+    "status": "success",
+    "order_id": "ord_12345",
+    "message": "Pago procesado exitosamente"
+  }
+  
+  ⚡ USUARIO RECIBE RESPUESTA EN 2 SEGUNDOS ⚡
+
+Paso 4: (Asincrónico) SQS guarda mensaje
+  ├─ Durabilidad: 14 días máximo
+  ├─ Replicado en múltiples AZs
+  └─ Garantizado: entrega al menos una vez
+
+Paso 5: (Asincrónico) Notification Worker lee de SQS
+  ├─ Lee mensaje cuando puede
+  ├─ Envía email al usuario
+  ├─ Envía SMS opcional
+  ├─ Actualiza dashboard en tiempo real
+  └─ Marca mensaje como procesado
+
+Si Worker falla:
+  ├─ SQS reintenta automáticamente
+  ├─ Máximo reintentos: configurable
+  ├─ Mensajes fallidos van a Dead Letter Queue
+  └─ Nunca se pierden datos
+```
+
+### Comparación: Sin SQS vs Con SQS
+
+| Aspecto | Sin SQS | Con SQS |
+|--------|---------|---------|
+| **Latencia usuario** | 10s (espera notificación) | 2s (respuesta inmediata) |
+| **Pérdida datos** | ALTA (si servicio cae) | CERO (garantizado) |
+| **Dependencia** | Fuerte (ambos servicios deben estar arriba) | Débil (funcionan independientes) |
+| **Escalabilidad** | Acoplada (ambos escalan juntos) | Independiente (cada uno escala solo) |
+| **Confiabilidad** | Baja (fallo en uno = fallo en otro) | Alta (fallo en uno ≠ fallo en otro) |
+| **Reintentos** | Manual | Automático |
+
+### Caso Real: Black Friday
+
+```
+NORMAL: 1000 órdenes/minuto
+BLACK FRIDAY: 10000 órdenes/minuto
+
+SIN SQS:
+├─ Payments Service intenta procesar 10000 pagos
+├─ Llama a Notifications Service
+├─ Notifications Service NO puede mantener ritmo
+├─ Colas se forman → timeouts
+├─ Usuarios: "¿Fue mi pago procesado?"
+├─ Algunos pagos se pierden
+└─ DESASTRE ❌
+
+CON SQS:
+├─ Payments Service procesa 10000 pagos
+├─ Coloca 10000 mensajes en SQS
+├─ Retorna respuesta al usuario (éxito)
+├─ SQS guarda todos los mensajes
+├─ Notifications Service procesa a su ritmo
+├─ Lee 100 mensajes/minuto, luego 200, luego 500
+├─ Eventualmente procesa todos
+├─ CERO pérdida de datos ✓
+└─ ÉXITO 🎉
+```
+
+### Ventajas de SQS:
+
+1. **Desacoplamiento**
+   - Payments Service no necesita saber si Notifications está arriba
+   - Pueden actualizarse independientemente
+
+2. **Confiabilidad**
+   - Mensajes se almacenan por 14 días
+   - Reintentos automáticos
+
+3. **Escalabilidad**
+   - Cada servicio escala según su carga
+   - No afecta al otro
+
+4. **Velocidad**
+   - Usuario recibe respuesta inmediata
+   - No espera a procesos lentos
+
+5. **Auditoría**
+   - Registro de cada mensaje
+   - Trazabilidad completa
+
+---
+
+## 6. ¿Dónde guardarías logs de errores?
+
+**Respuesta:** **CloudWatch Logs**
+
+### Estructura de Logs:
+
+```
+CloudWatch Logs tiene grupos por servicio:
+
+/app/auth-service
+├─ Logs de validación de JWT
+├─ Errores de Cognito
+└─ Intentos de acceso fallidos
+
+/app/products-service
+├─ Logs de consultas de BD
+├─ Errores de DynamoDB
+├─ Timeouts
+└─ Cache hits/misses
+
+/app/payments-service
+├─ Logs de procesamiento de pagos
+├─ Errores de Stripe
+├─ SQS messages
+└─ Transacciones completadas
+
+/aws/rds/instance/mydb
+├─ Logs de BD PostgreSQL
+├─ Queries lentos
+├─ Errores de conexión
+└─ Backups
+
+/aws/dynamodb
+├─ Logs de DynamoDB
+├─ Throttling
+├─ Capacity exceeded
+└─ Índices
+
+/aws/apigateway
+├─ Logs de API Gateway
+├─ Requests/Responses
+├─ Errores de validación
+└─ Rate limiting triggered
+
+/aws/lambda
+├─ Logs de ejecuciones
+├─ Errores de función
+├─ Duración
+└─ Memory usage
+```
+
+### Estructura de un Log:
+
+```json
+{
+  "timestamp": "2024-05-02T15:30:45.123Z",
+  "service": "payments-service",
+  "level": "ERROR",
+  "user_id": "usr_12345",
+  "request_id": "req_abc123xyz",
+  "error_code": "STRIPE_TIMEOUT",
+  "message": "Stripe API no respondió después de 3 reintentos",
+  "duration_ms": 35000,
+  "stack_trace": "Error at Stripe.charge...",
+  "context": {
+    "amount": 1500,
+    "currency": "ARS",
+    "retry_count": 3,
+    "stripe_request_id": "stripe_req_xyz"
+  }
+}
+```
+
+### Búsquedas Comunes:
+
+```
+1. Errores en últimas 24 horas:
+   fields @timestamp, @message, service
+   | filter @level = "ERROR"
+   | stats count() by service
+
+2. Latencia de pagos:
+   fields @duration
+   | filter service = "payments-service"
+   | stats avg(@duration), max(@duration), pct(@duration, 95)
+
+3. Usuarios con problemas:
+   fields user_id, @message
+   | filter @level = "ERROR"
+   | stats count() by user_id
+   | sort count() desc
+
+4. Errores de DynamoDB:
+   fields @message
+   | filter @message like /DynamoDB|throttling|capacity/
+   | stats count() by @message
+
+5. Solicitudes fallidas:
+   fields request_id, error_code, @timestamp
+   | filter @level = "ERROR"
+   | stats count() by error_code
+```
+
+### Alertas Automáticas:
+
+```
+CloudWatch Alarms monitorea logs:
+
+1. Error Rate > 5% en 5 minutos
+   └─ Acción: SNS → Slack → @backend-team
+
+2. Latencia p99 > 1000ms
+   └─ Acción: SNS → PagerDuty → oncall engineer
+
+3. RDS CPU > 80%
+   └─ Acción: Auto-scaling + SNS
+
+4. DynamoDB Throttling
+   └─ Acción: SNS + Auto-scaling
+
+5. Stripe API Timeout
+   └─ Acción: SNS → Slack → retry workflow
+```
+
+### Retención de Logs:
+
+```
+CloudWatch Logs puede guardar:
+├─ 7 días (por defecto)
+├─ 30 días
+├─ 90 días
+├─ 1 año
+├─ 2 años
+└─ Indefinido (archive a S3)
+
+Recomendación:
+├─ Production: 90 días
+├─ Staging: 30 días
+├─ Dev: 7 días
+└─ Archive críticos a S3 indefinido
+```
+
+### Integración con Herramientas Externas:
+
+```
+CloudWatch Logs → DataDog
+               → New Relic
+               → Splunk
+               → ELK Stack
+               → Sumologic
+               → Slack
+               → PagerDuty
+```
+
+### ¿Por qué CloudWatch?
+
+```
+✓ Centralizado (un solo lugar)
+✓ Búsqueda rápida en terabytes de logs
+✓ Insights avanzados (estadísticas, patrones)
+✓ Alertas automáticas
+✓ Integración con AWS nativa
+✓ Escalable automáticamente
+✓ Económico
+✓ Retención configurable
+✓ Exportable a S3 para análisis histórico
+```
+
+---
+
+## 7. ¿Qué información guardarías en Secrets Manager?
+
+**Respuesta:** **Todas las credenciales y claves sensibles**
+
+### Qué Guardar en Secrets Manager:
+
+#### **CREDENCIALES DE BASE DE DATOS:**
+
+```
+prod/rds/master-password
+├─ username: admin
+├─ password: "secreto_muy_largo_123"
+└─ host: mydb.xxxx.us-east-1.rds.amazonaws.com
+
+prod/rds/read-replica-password
+├─ username: readonly_user
+└─ password: "otra_contraseña_segura"
+```
+
+#### **EXTERNAL API KEYS:**
+
+```
+prod/stripe-keys
+├─ api_key_live: "sk_live_..."
+├─ api_key_test: "sk_test_..."
+├─ webhook_secret: "whsec_..."
+└─ account_id: "acct_..."
+
+prod/sendgrid-api-key
+├─ key: "SG.xxxxxxxxxxxx"
+└─ from_email: "no-reply@company.com"
+
+prod/twilio-credentials
+├─ account_sid: "ACxxxxxxxxxx"
+├─ auth_token: "xxxxxxxxxxxx"
+└─ phone_number: "+15555551234"
+
+prod/google-oauth
+├─ client_id: "xxx.apps.googleusercontent.com"
+├─ client_secret: "xxxxxx"
+└─ redirect_uri: "https://myapp.com/auth/callback"
+```
+
+#### **ENCRYPTION KEYS:**
+
+```
+prod/jwt-secret
+└─ secret: "super_secret_key_para_firmar_jwt"
+
+prod/encryption-master-key
+└─ key: "kms-key-id-xxxxx" (o key material)
+
+prod/rsa-keys
+├─ private_key: "-----BEGIN PRIVATE KEY-----"
+└─ public_key: "-----BEGIN PUBLIC KEY-----"
+```
+
+#### **SSL/TLS CERTIFICATES:**
+
+```
+prod/ssl-certificate
+├─ certificate: "-----BEGIN CERTIFICATE-----"
+├─ private_key: "-----BEGIN PRIVATE KEY-----"
+├─ chain: "-----BEGIN CERTIFICATE-----"
+└─ expiration: "2025-05-02T23:59:59Z"
+```
+
+#### **ADMIN CREDENTIALS (Si es necesario):**
+
+```
+prod/admin-credentials
+├─ email: "admin@company.com"
+├─ password: "super_segura"
+└─ mfa_secret: "xxxxxx"
+```
+
+### ESTRUCTURA RECOMENDADA:
+
+```json
+{
+  "secret": {
+    "prod/payments-service/stripe": {
+      "api_key_live": "sk_live_...",
+      "api_key_test": "sk_test_...",
+      "webhook_secret": "whsec_...",
+      "account_id": "acct_..."
+    },
+    "rotation": {
+      "enabled": true,
+      "rules": {
+        "AutomaticallyAfterDays": 90
+      }
+    },
+    "tags": {
+      "service": "payments-service",
+      "environment": "prod",
+      "owner": "backend-team"
+    },
+    "description": "Stripe Live and Test Keys for Production"
+  }
+}
+```
+
+### ¿QUÉ NO GUARDAR EN SECRETS MANAGER?
+
+```
+❌ NO guardes:
+- Configuración no sensible
+- Variables de entorno públicas
+- Documentación
+- Código fuente
+- Datos de usuarios (PII)
+
+✅ GUARDA EN:
+- Configuration files: app.json
+- Database: RDS/DynamoDB
+- Secrets Manager: contraseñas/keys
+```
+
+### ACCESO DESDE LAMBDA:
+
+```python
+import boto3
+import json
+
+# Cliente de Secrets Manager
+client = boto3.client('secretsmanager')
+
+def lambda_handler(event, context):
+    try:
+        # Obtener secreto
+        response = client.get_secret_value(
+            SecretId='prod/payments-service/stripe'
+        )
+        
+        # Parsear
+        secret = json.loads(response['SecretString'])
+        
+        # Usar
+        stripe_key = secret['api_key_live']
+        stripe.api_key = stripe_key
+        
+        # Procesar pago...
+        
+        return {
+            'statusCode': 200,
+            'body': 'Pago procesado'
+        }
+    
+    except Exception as e:
+        print(f"Error obteniendo secreto: {e}")
+        return {
+            'statusCode': 500,
+            'body': 'Error'
+        }
+```
+
+### ROTACIÓN AUTOMÁTICA:
+
+```
+Secrets Manager puede rotar automáticamente:
+
+1. Cada 30 días (contraseña de BD)
+2. Cada 60 días (API keys externas)
+3. Cada 90 días (certificados)
+
+Ventajas:
+✓ Revocación automática de contraseñas antiguas
+✓ Cero downtime durante rotación
+✓ Lambda custom para integración
+✓ Auditoría de rotaciones
+✓ Alertas en caso de fallo
+```
+
+### SEGURIDAD DE SECRETS MANAGER:
+
+```
+✓ Encriptación en reposo (KMS)
+✓ Encriptación en tránsito (TLS 1.2+)
+✓ Auditoría con CloudTrail
+✓ Permisos granulares (IAM)
+✓ Aislamiento por región
+✓ Backups automáticos
+✓ Versionado de secretos
+✓ Historial de cambios
+
+Permiso de IAM:
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": [
+        "secretsmanager:GetSecretValue"
+      ],
+      "Resource": [
+        "arn:aws:secretsmanager:region:account:secret:prod/*"
+      ]
+    }
+  ]
+}
+```
+
+### ¿Por qué Secrets Manager?
+
+```
+✓ Centralizado
+✓ Seguro (encriptado, auditado)
+✓ Escalable
+✓ Rotación automática
+✓ Integración nativa con AWS
+✓ Acceso controlado (IAM)
+✓ Historial de versiones
+✓ Recuperación ante desastres
+
+vs Guardar en código:
+❌ Exposición en GitHub
+❌ Accesible a todos en el repo
+❌ Imposible rotación
+❌ Sin auditoría
+❌ SIN SEGURIDAD
+```
+
+---
+
+## RESUMEN FINAL
+
+| Pregunta | Respuesta | Servicio |
+|----------|-----------|----------|
+| **1. Qué recibe primero?** | DNS Lookup | Route 53 |
+| **2. ¿Para qué CloudFront?** | CDN - Caché estático | CloudFront |
+| **3. ¿Rol API Gateway?** | Enrutador y validador | API Gateway |
+| **4. ¿Dónde autenticación?** | Validación de usuarios | Cognito |
+| **5. ¿Por qué SQS?** | Desacoplamiento asincrónico | SQS |
+| **6. ¿Dónde logs?** | Centralización de logs | CloudWatch |
+| **7. ¿Qué en Secrets?** | Credenciales sensibles | Secrets Manager |
+
+---
+
+**Última actualización:** Mayo 2024
+**Tarea completa:** ✅ Lista para entregar
